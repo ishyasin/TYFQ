@@ -20,7 +20,7 @@
 <main class="wrap">
   <form class="box login" id="login" hidden>
     <h1>Quiz master sign in</h1>
-    <p>For the quiz master only. Players join by scanning the QR code on the TV.</p>
+    <p>For the quiz master only.</p>
     <label class="field">Email<input id="email" type="email" autocomplete="username" required></label>
     <label class="field">Password<input id="password" type="password" autocomplete="current-password" required></label>
     <button class="btn">Sign in</button>
@@ -39,7 +39,7 @@
         <div><span>Players</span><strong id="stPlayers">0</strong></div>
         <div><span>Answers</span><strong id="stAnswers">–</strong></div>
         <div><span>Question</span><strong id="stQuestion">–</strong></div>
-        <div id="stTimeBox"><span>Time left</span><strong id="stTime">–</strong></div>
+        <div id="stTimeBox"><span id="stTimeLabel">Time left</span><strong id="stTime">–</strong></div>
       </div>
       <div class="cols">
         <div class="side">
@@ -56,7 +56,7 @@
         </div>
         <div class="side">
           <div class="box" id="readyBox"><h2>Ready to start</h2><ul class="checks" id="checks"></ul></div>
-          <div class="box" id="qrBox"><h2>Scan to join</h2><div id="qr"></div><p id="qrNote"></p></div>
+          <div class="box" id="qrBox"><h2>Scan to join</h2><div id="qr"></div><p class="codeline" id="codeLive"></p><p id="qrNote"></p></div>
           <div class="box" id="boardBox"><h2>Leaderboard</h2><ol class="board" id="board"></ol></div>
         </div>
       </div>
@@ -76,7 +76,7 @@
     <section data-panel="settings" hidden>
       <div class="cols even">
         <div class="box"><h2>Joining passcode</h2>
-          <p>Built into the QR code on the TV, so players only type their name. Open the TV screen in a browser where you are signed in.</p>
+          <p>Give this to players in person. It is only ever shown here on your admin, never on the TV or in the QR code.</p>
           <p class="code" id="codeNow"></p>
           <form id="codeForm" class="inline"><input id="code" maxlength="32" autocomplete="off" aria-label="New passcode" placeholder="New passcode"><button class="btn">Save</button></form>
         </div>

@@ -32,7 +32,7 @@ async function boot() {
   if (!data.session || !await run(db.rpc('is_quiz_admin'))) { $('login').hidden = false; return; }
   $('login').hidden = true; $('app').hidden = false; $('topacts').hidden = false;
   if (started) return; started = true;
-  await syncClock(); await loadQuestions(); code = await joinCode();
+  await syncClock(); await loadQuestions(); await loadCode();
   showTab('live');
   watch(refresh); setInterval(paintClock, 250);
 }
@@ -48,54 +48,43 @@ function showTab(t) { tab = t; all('[data-tab]').forEach(b => b.setAttribute('ar
 all('[data-tab]').forEach(b => b.onclick = () => showTab(b.dataset.tab));
 
 /* ---------- Data ---------- */
+// The passcode is shown to the quiz master. If it can't be read, say why instead of "not set"
+let codeProblem = '';
+async function loadCode() { try { code = await run(db.rpc('quiz_join_code')); codeProblem = ''; } catch (e) { code = null; codeProblem = /find the function|schema cache/i.test(e.message) ? 'Can\'t read the passcode. Run the new setup.sql in Supabase, then reload this page.' : 'Can\'t read the passcode: ' + e.message; } }
 async function loadQuestions() { qs = await run(db.from('quiz_questions').select('*').order('position').order('id')); bankKey = liveKey = ''; }
 async function refresh() {
-  let s = await state();
-  if (s.phase === 'answering' && Date.parse(s.deadline) <= now()) { await run(db.rpc('close_quiz')); s = await state(); }
-  const p = await players(), a = await answers(s.number);
+  await run(db.rpc('quiz_tick')); // moves the quiz on if the next stage is due
+  const s = await state(), p = await players(), a = await answers(s.number);
   S = s; P = p; A = a; paint();
 }
 
-/* ---------- The next step: one big button that always does the right thing ---------- */
-async function showQuestion(n) {
-  const q = qs[n - 1]; let photo = null;
-  if (q.photo) photo = (await run(db.storage.from('quiz-media').createSignedUrl(q.photo, 3600))).signedUrl;
-  await update({ number: n, phase: 'ready', round_name: q.round_name, remaining: q.seconds, question: { prompt: q.prompt, kind: q.kind, options: q.options, photo, zoom: q.zoom } });
-}
-const lock = () => update({ phase: 'locked' });
-const board = () => update({ phase: 'leaderboard' });
-const finish = () => update({ phase: 'finished' });
-const nextQuestion = () => showQuestion(S.number + 1);
-const runFor = secs => update({ phase: 'answering', deadline: new Date(now() + secs * 1000).toISOString() });
-const startTimer = () => runFor(S.remaining);
-const reopen = () => runFor(10);
-const pause = () => update({ phase: 'paused', remaining: Math.max(1, secondsLeft(S)) });
-const extend = () => S.phase === 'answering' ? update({ deadline: new Date(Date.parse(S.deadline) + 10000).toISOString() }) : update({ remaining: S.remaining + 10 });
-async function saveMarks() {
-  const marks = {}; all('[data-player]').forEach(r => marks[r.dataset.player] = r.dataset.right === '1' ? 1 : 0); // one for each right answer
-  await run(db.rpc('score_quiz', { q: S.number, marks }));
-}
-async function reveal() { await saveMarks(); await update({ phase: 'revealed', question: { ...S.question, reveal: answerText(current()) } }); }
+/* ---------- Running the quiz. The database moves it on by itself (quiz_tick in setup.sql); these are the quiz master's overrides ---------- */
+// Applies only if the quiz is still at the stage on screen, so a late tap can't undo a stage that has moved on
+const step = v => run(db.from('quiz_state').update(v).eq('id', 1).eq('phase', S.phase).eq('number', S.number));
+const inSecs = n => new Date(now() + n * 1000).toISOString();
+// Picture links last 12 hours, so they are made when the quiz starts
+async function signPhotos() { for (const q of qs) if (q.photo) await run(db.from('quiz_questions').update({ photo_url: (await run(db.storage.from('quiz-media').createSignedUrl(q.photo, 43200))).signedUrl }).eq('id', q.id)); }
+const start = async () => { await loadQuestions(); await signPhotos(); await run(db.rpc('quiz_next', { p_from: 0 })); };
+const next = () => run(db.rpc('quiz_next', { p_from: S.number }));
+const stopped = () => S.held || S.phase === 'paused';
+const pause = () => S.phase === 'answering' ? step({ phase: 'paused', remaining: Math.max(1, secondsLeft(S)) }) : step({ held: true, next_at: null });
+const resume = () => S.phase === 'paused' ? step({ phase: 'answering', deadline: inSecs(S.remaining) }) : step({ held: false, next_at: inSecs(S.phase === 'ready' ? 3 : 1) });
+const extend = () => S.phase === 'answering' ? step({ deadline: new Date(Date.parse(S.deadline) + 10000).toISOString() }) : step({ remaining: S.remaining + 10 });
+const lock = () => step({ phase: 'locked' });
+const reopen = () => step({ phase: 'answering', marking: false, deadline: inSecs(10) });
+const marks = () => Object.fromEntries(all('[data-player]').map(r => [r.dataset.player, r.dataset.right === '1' ? 1 : 0])); // one for each right answer
 
 function plan() {
-  const q = current(), last = S.number >= qs.length, next = qs[S.number], roundEnds = q && next && next.round_name !== q.round_name;
-  const b = (label, fn, cls) => ({ label, fn, cls });
-  const plus = b('+10 seconds', extend), end = b('Finish the quiz', async () => { if (await ask('Finish the quiz now?', 'The TV will show the final results. You can\'t go back to the questions.', 'Finish')) await finish(); });
-  switch (S.phase) {
-    case 'lobby': { const why = !code ? 'Set a joining passcode in Settings first.' : !qs.length ? 'Add your questions first.' : !P.length ? 'Waiting for the first player to scan in.' : 'No one can join once you start, so check everyone is in.';
-      return { main: b('Start the quiz', () => showQuestion(1), 'go'), off: !code || !qs.length || !P.length, hint: why, more: [] }; }
-    case 'ready': return { main: b('Start the timer · ' + S.remaining + ' seconds', startTimer, 'go'), hint: 'The question is on the TV. Read it out, then start.', more: [plus, b('Skip this question', last ? finish : nextQuestion)] };
-    case 'answering': return { main: b('Lock answers now', lock), hint: 'Locks by itself when time is up or everyone has answered.', more: [b('Pause', pause), plus] };
-    case 'paused': return { main: b('Resume the timer · ' + S.remaining + ' seconds', startTimer, 'go'), hint: '', more: [plus, b('Lock answers', lock)] };
-    case 'locked': return { main: b('Save marks and reveal', reveal), hint: A.length ? 'Check the marks below first.' : 'No one answered this one.', more: A.length < P.length ? [b('Reopen for 10 seconds', reopen)] : [] };
-    case 'revealed': {
-      const keep = fn => async () => { if (A.length) await saveMarks(); await fn(); }; // any changed mark is saved before moving on
-      const lb = b('Show the leaderboard', keep(board)), nx = b('Next question', keep(nextQuestion)), more = A.length ? [b('Update marks', async () => { await saveMarks(); toast('Scores updated'); })] : [];
-      if (last) return { main: b('Show the final results', keep(finish), 'go'), hint: 'That was the last question.', more: [lb, ...more] };
-      return roundEnds ? { main: lb, hint: 'End of ' + q.round_name + '. Next round: ' + next.round_name + '.', more: [nx, ...more, end] } : { main: nx, hint: '', more: [lb, ...more, end] }; }
-    case 'leaderboard': return last ? { main: b('Show the final results', finish, 'go'), hint: '', more: [] } : { main: b('Next question', nextQuestion), hint: 'Up next: question ' + (S.number + 1) + ', ' + next.round_name + '.', more: [end] };
-    default: return { main: b('Set up a new game', async () => showTab('settings')), hint: 'The final results are on the TV.', more: [] };
-  }
+  const last = S.number >= qs.length, b = (label, fn, cls) => ({ label, fn, cls });
+  const plus = b('+10 seconds', extend), lockNow = b('Lock answers now', lock), skip = b('Skip this question', next), on = b(last ? 'Final results now' : 'Next question now', next);
+  const end = b('Finish the quiz', async () => { if (await ask('Finish the quiz now?', 'The TV will show the final results. You can\'t go back to the questions.', 'Finish')) await update({ phase: 'finished', next_at: null, held: false, marking: false }); });
+  const extra = { ready: [plus, skip], answering: [plus, lockNow], paused: [plus, lockNow], revealed: [on], leaderboard: [on] }[S.phase] || [];
+  if (S.phase === 'lobby') { const why = !code ? codeProblem || 'Set a joining passcode in Settings first.' : !qs.length ? 'Add your questions first.' : !P.length ? 'Waiting for the first player to scan in.' : 'It then runs by itself. No one can join once you start, so check everyone is in.';
+    return { main: b('Start the quiz', start, 'go'), off: !code || !qs.length || !P.length, hint: why, more: [] }; }
+  if (S.phase === 'finished') return { main: b('Set up a new game', async () => showTab('settings')), hint: 'The final results are on the TV.', more: [] };
+  if (S.phase === 'locked') return S.marking ? { main: b('Save marks and carry on', () => run(db.rpc('quiz_mark', { q: S.number, marks: marks() })), 'go'), hint: 'The quiz is waiting for you. Check the answers marked Wrong.', more: A.length < P.length ? [b('Reopen for 10 seconds', reopen)] : [] } : { main: b('Marking…'), off: true, hint: '', more: [] };
+  if (stopped()) return { main: b('Resume the quiz', resume, 'go'), hint: 'Paused. Nothing moves until you resume.', more: [...extra, end] };
+  return { main: b('Pause', pause), hint: { ready: 'Read the question out. The timer starts by itself.', answering: 'Locks when time is up or everyone has answered.', revealed: 'The leaderboard is next.', leaderboard: last ? 'The final results are next.' : 'Question ' + (S.number + 1) + ' is next.' }[S.phase], more: extra };
 }
 
 /* ---------- Painting ---------- */
@@ -105,11 +94,12 @@ function paintButtons() {
   $('more').replaceChildren(...p.more.map(x => { const e = document.createElement('button'); e.className = 'btn ghost'; e.textContent = x.label; e.disabled = busy; e.onclick = () => go(x.fn); return e; }));
 }
 function paintClock() {
-  if (!S) return; const n = S.phase === 'answering' ? secondsLeft(S) : ['ready', 'paused'].includes(S.phase) ? S.remaining : null;
+  if (!S) return; const n = S.phase === 'answering' ? secondsLeft(S) : S.phase === 'paused' ? S.remaining : nextIn(S);
+  $('stTimeLabel').textContent = S.phase === 'ready' ? 'Timer starts in' : ['revealed', 'leaderboard'].includes(S.phase) ? 'Moves on in' : 'Time left';
   $('stTime').textContent = n === null ? '–' : n + ' s'; $('stTimeBox').className = S.phase === 'answering' && n <= 5 ? 'low' : '';
 }
 function paint() {
-  const q = current(), [label, cls] = PHASES[S.phase] || [S.phase, ''];
+  const q = current(), [label, cls] = S.held ? ['Paused', 'wait'] : S.phase === 'locked' && S.marking ? ['Needs your marks', 'wait'] : PHASES[S.phase] || [S.phase, ''];
   $('phase').textContent = label; $('phase').className = 'badge ' + cls;
   $('stPlayers').textContent = P.length; $('stQuestion').textContent = S.number ? S.number + ' of ' + qs.length : qs.length + ' ready';
   $('stAnswers').textContent = S.number && S.phase !== 'ready' ? A.length + ' of ' + P.length : '–'; paintClock();
@@ -127,9 +117,10 @@ function paintSide() {
   const lobby = S.phase === 'lobby'; $('readyBox').hidden = $('qrBox').hidden = !lobby; $('boardBox').hidden = lobby;
   if (lobby) {
     const li = (ok, t, d) => '<li class="' + (ok ? 'ok' : '') + '">' + t + '<span>' + d + '</span></li>';
-    $('checks').innerHTML = li(code, 'Joining passcode', code ? 'Set, and built into the QR code' : 'Set one in Settings') + li(qs.length, 'Questions', qs.length ? plural(qs.length, 'question') + ' in ' + plural(new Set(qs.map(x => x.round_name)).size, 'round') : 'Add some in Questions') + li(P.length, 'Players', P.length ? plural(P.length, 'player') + ' joined' : 'No one has scanned in yet');
-    const link = joinLink(code); if (qrKey !== link) { qrKey = link; $('qr').replaceChildren(); new QRCode($('qr'), { text: link, width: 380, height: 380 }); }
-    $('qrNote').textContent = code ? 'The same code is on the TV. Players only type their name.' : 'Players will also need a passcode.';
+    $('checks').innerHTML = li(code, 'Joining passcode', code ? 'Set. Give it out in person' : esc(codeProblem) || 'Set one in Settings') + li(qs.length, 'Questions', qs.length ? plural(qs.length, 'question') + ' in ' + plural(new Set(qs.map(x => x.round_name)).size, 'round') : 'Add some in Questions') + li(P.length, 'Players', P.length ? plural(P.length, 'player') + ' joined' : 'No one has scanned in yet');
+    const link = joinLink(); if (qrKey !== link) { qrKey = link; $('qr').replaceChildren(); new QRCode($('qr'), { text: link, width: 380, height: 380 }); }
+    $('codeLive').innerHTML = code ? 'Passcode<strong>' + esc(code) + '</strong>' : '';
+    $('qrNote').textContent = code ? 'Only you can see this. Players need it after scanning.' : 'Players also need a passcode.';
   } else {
     const pos = places(P); const got = Object.fromEntries(['revealed', 'leaderboard'].includes(S.phase) ? A.map(x => [x.player, x.points]) : []);
     $('board').innerHTML = P.map((x, i) => '<li class="p' + pos[i] + '"><b>' + pos[i] + '</b><span>' + esc(x.name) + '</span>' + (got[x.id] ? '<em>+' + fmt(got[x.id]) + '</em>' : '') + '<strong>' + fmt(x.score) + '</strong></li>').join('') || '<li><span>No players</span></li>';
@@ -143,23 +134,20 @@ function paintRoster() {
 }
 
 /* ---------- Marking ---------- */
-// Suggested marks ignore capitals, accents, punctuation and a leading "the"; the quiz master always has the last word
-const norm = x => String(x).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/&/g, ' and ').replace(/[^\p{L}\p{N}.]+/gu, ' ').trim().replace(/^(the|an?) /, '').replace(/ /g, '');
-function suggest(q, x) {
-  return [q.correct, ...String(q.alternatives || '').split(',')].map(norm).filter(Boolean).includes(norm(x.answer)) ? 1 : 0;
-}
+// Marks are suggested by the database (quiz_norm in setup.sql); the quiz master always has the last word
 function paintMarks(q) {
-  const show = q && ['answering', 'paused', 'locked', 'revealed'].includes(S.phase); $('markBox').hidden = !show; if (!show) { markKey = ''; return; }
-  const edit = ['locked', 'revealed'].includes(S.phase);
-  const key = JSON.stringify([S.phase, S.number, A.map(x => [x.player, x.answer]), P.map(x => x.id), q.correct, q.alternatives]); if (key === markKey) return; markKey = key;
-  $('markNote').textContent = !edit ? 'Who has answered so far' : S.phase === 'revealed' ? 'Change a mark, then press Update marks' : 'Marked for you. Change any you disagree with';
+  const show = q && ['answering', 'paused', 'locked', 'revealed', 'leaderboard'].includes(S.phase); $('markBox').hidden = !show; if (!show) { markKey = ''; return; }
+  const live = ['revealed', 'leaderboard'].includes(S.phase), edit = live || (S.phase === 'locked' && S.marking);
+  const key = JSON.stringify([S.phase, S.number, S.marking, A.map(x => [x.player, x.answer, live ? x.points : 0]), P.map(x => x.id), q.correct, q.alternatives]); if (key === markKey) return; markKey = key;
+  $('markNote').textContent = !edit ? 'Who has answered so far' : live ? 'Tap to change a mark. It saves straight away' : 'Marked for you. Change any you disagree with';
   $('marks').innerHTML = A.map(x => { const name = esc((P.find(y => y.id === x.player) || {}).name || 'Player'); if (!edit) return '<div class="ansrow"><b>' + name + '</b><span>Answered</span></div>';
-    const v = S.phase === 'revealed' ? x.points : suggest(q, x), opt = q.kind === 'mc' ? q.options[x.answer.charCodeAt(0) - 65] : null;
+    const v = x.points, opt = q.kind === 'mc' ? q.options[x.answer.charCodeAt(0) - 65] : null;
     return '<div class="ansrow" data-player="' + esc(x.player) + '" data-right="' + (v > 0 ? 1 : 0) + '"><b>' + name + '</b><span>' + esc(x.answer) + (opt ? ' — ' + esc(opt) : '') + '</span><span class="seg"><button class="y">Right</button><button class="n">Wrong</button></span></div>'; }).join('') +
     P.filter(p => !A.some(x => x.player === p.id)).map(p => '<div class="ansrow"><b>' + esc(p.name) + '</b><span class="none">' + (edit ? 'No answer' : 'Still thinking') + '</span></div>').join('');
   all('[data-player]').forEach(r => { const [y, n] = r.querySelectorAll('.seg button');
     const set = v => { r.dataset.right = v; y.setAttribute('aria-pressed', v === '1'); n.setAttribute('aria-pressed', v === '0'); }; set(r.dataset.right);
-    y.onclick = () => set('1'); n.onclick = () => set('0'); });
+    const tap = v => { if (r.dataset.right === v) return; set(v); if (live) { const no = S.number, m = marks(); go(async () => { await run(db.rpc('score_quiz', { q: no, marks: m })); toast('Score updated'); }); } };
+    y.onclick = () => tap('1'); n.onclick = () => tap('0'); });
 }
 
 /* ---------- Questions ---------- */
@@ -215,7 +203,7 @@ $('qForm').onsubmit = async e => {
   try {
     if (photoFile) { q.photo = crypto.randomUUID(); await run(db.storage.from('quiz-media').upload(q.photo, photoFile, { contentType: photoFile.type })); }
     await run(editing ? db.from('quiz_questions').update(q).eq('id', editing.id) : db.from('quiz_questions').insert({ ...q, position: lastPos() + 1 }));
-    await loadQuestions(); await refresh(); $('qDialog').close(); toast(editing ? 'Question saved' : 'Question added');
+    await loadQuestions(); if (inPlay() && q.photo) await signPhotos(); await refresh(); $('qDialog').close(); toast(editing ? 'Question saved' : 'Question added');
   } catch (err) { $('qMsg').textContent = err.message; }
   $('qSave').disabled = false;
 };
@@ -245,8 +233,8 @@ $('iForm').onsubmit = async e => { e.preventDefault(); $('iMsg').textContent = '
   try { const list = parseRows($('iText').value); await run(db.from('quiz_questions').insert(list)); await loadQuestions(); await refresh(); $('iDialog').close(); toast(plural(list.length, 'question') + ' added'); } catch (err) { $('iMsg').textContent = err.message; } };
 
 /* ---------- Settings ---------- */
-function paintCode() { $('codeNow').textContent = code || 'Not set'; }
-$('codeForm').onsubmit = e => { e.preventDefault(); go(async () => { await run(db.rpc('set_quiz_code', { c: $('code').value })); $('code').value = ''; code = await joinCode(); paintCode(); toast('Passcode saved. The QR code has changed'); }); };
+function paintCode() { $('codeNow').textContent = code || codeProblem || 'Not set'; }
+$('codeForm').onsubmit = e => { e.preventDefault(); go(async () => { await run(db.rpc('set_quiz_code', { c: $('code').value })); $('code').value = ''; await loadCode(); paintCode(); toast('Passcode saved'); }); };
 $('resetWord').oninput = () => $('resetBtn').disabled = $('resetWord').value.trim().toUpperCase() !== 'RESET';
 $('resetForm').onsubmit = e => { e.preventDefault(); if ($('resetBtn').disabled) return; go(async () => { await run(db.rpc('reset_quiz')); $('resetWord').value = ''; $('resetBtn').disabled = true; await loadQuestions(); showTab('live'); toast('Ready for a new game. Everyone scans in again'); }); };
 
