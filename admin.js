@@ -1,1 +1,253 @@
-login(async()=>{let edit=null; $('main').innerHTML='<nav><a class="host-launch" href="host.html">Host live quiz →</a> · <a href="index.html">TV</a></nav><section><h2>Game controls</h2><label>Joining passcode <input id="resetcode" type="password" maxlength="32" autocomplete="new-password" placeholder="Set your own passcode"></label><button id="savecode">Save passcode</button><p id="codestatus"></p><button id="resetgame">Reset game</button><p>Clears players, answers and scores; keeps questions and photos.</p></section><section><h2>Question editor</h2><label>Order <input id="pos" type="number" value="1"></label><label>Round <input id="round" value="General knowledge"></label><label>Type <select id="kind"><option value="mc">Multiple choice</option><option value="photo">Guess photo</option><option value="text">Picture puzzle / text</option><option value="number">Closest wins</option></select></label><label>Question <input id="prompt"></label><label>Options A–D (one per line)<textarea id="options"></textarea></label><label>Correct answer (letter for MC)<input id="correct"></label><label>Accepted alternatives (comma separated)<input id="alts"></label><label>Photo <input id="file" type="file" accept="image/*"></label><label>Zoom % <input id="zoom" type="number" value="400" min="100" max="800"></label><label>Seconds <input id="seconds" type="number" value="20" min="5" max="120"></label><label>Points <input id="points" type="number" value="1000"></label><button id="save">Save question</button><button id="new">New question</button></section><section id="bank"></section>';async function codeStatus(){$('codestatus').textContent=await run(db.rpc('quiz_code_configured'))?'Passcode configured. Enter a new one to change it.':'No passcode configured.';} $('savecode').onclick=()=>act(async()=>{await run(db.rpc('set_quiz_code',{c:$('resetcode').value}));$('resetcode').value='';await codeStatus();});await codeStatus();$('resetgame').onclick=()=>act(async()=>{if(confirm('Reset the game and remove all players, answers and scores?')){await run(db.rpc('reset_quiz'));alert('Game reset. Players can join again.')}});let existing=null;async function list(){const qs=await run(db.from('quiz_questions').select('*').order('position'));$('bank').replaceChildren();qs.forEach(q=>{const d=document.createElement('div');d.className='tile';d.textContent=q.position+' · '+q.round_name+' · '+q.prompt;const b=document.createElement('button');b.textContent='Edit';b.onclick=()=>{edit=q.id;existing=q.photo;for(const [id,v] of Object.entries({pos:q.position,round:q.round_name,kind:q.kind,prompt:q.prompt,options:q.options.join('\n'),correct:q.correct,alts:q.alternatives,zoom:q.zoom,seconds:q.seconds,points:q.points}))$(id).value=v;window.scrollTo(0,0)};const del=document.createElement('button');del.textContent='Delete';del.onclick=()=>act(async()=>{if(confirm('Delete question?')){await run(db.from('quiz_questions').delete().eq('id',q.id));await list()}});d.append(b,del);$('bank').append(d)})}$('new').onclick=()=>location.reload();$('save').onclick=()=>act(async()=>{const v=id=>$(id).value.trim();let options=v('options').split('\n').filter(Boolean);if(!v('prompt')||!v('correct')||!v('round'))throw Error('Enter round, question and correct answer');if(v('kind')==='mc'&&(options.length!==4||!['A','B','C','D'].includes(v('correct').toUpperCase())))throw Error('Enter four options and correct letter');if(v('kind')!=='mc')options=[];let photo=existing;const f=$('file').files[0];if(f){if(f.size>5e6||!f.type.startsWith('image/'))throw Error('Image must be under 5 MB');photo=crypto.randomUUID();await run(db.storage.from('quiz-media').upload(photo,f,{contentType:f.type}))}const q={position:+v('pos'),round_name:v('round'),kind:v('kind'),prompt:v('prompt'),options,correct:v('correct'),alternatives:v('alts'),photo,zoom:v('kind')==='photo'?+v('zoom'):100,seconds:+v('seconds'),points:+v('points')};await run(edit?db.from('quiz_questions').update(q).eq('id',edit):db.from('quiz_questions').insert(q));edit=null;existing=null;$('prompt').value='';$('file').value='';await list()});await list()});
+/* Quiz master console: one page to run the live quiz, edit questions, see players and change settings.
+   Uses db, $, esc, run, act, state, update, players, answers, watch, places, joinCode and joinLink from config.js. */
+let qs = [], S = null, P = [], A = [], code = null, tab = 'live', busy = false, started = false;
+let markKey = '', liveKey = '', bankKey = '', qrKey = null;
+const KINDS = { mc: 'MCQ', photo: 'Guess the picture', text: 'Typed answer' };
+const PHASES = { lobby: ['Waiting for players', 'wait'], ready: ['Question on the TV', 'wait'], answering: ['Answering now', 'on'], paused: ['Paused', 'wait'], locked: ['Answers locked', 'wait'], revealed: ['Answer revealed', 'on'], leaderboard: ['Leaderboard on the TV', 'on'], finished: ['Quiz finished', ''] };
+const all = s => [...document.querySelectorAll(s)];
+const inPlay = () => S && !['lobby', 'finished'].includes(S.phase);
+const plural = (n, w) => n + ' ' + w + (n === 1 ? '' : 's');
+const fmt = n => Number(n || 0).toLocaleString('en-GB');
+const current = () => S && S.number ? qs[S.number - 1] : null;
+const letterOf = q => String(q.correct).trim().toUpperCase();
+const answerText = q => q.kind === 'mc' ? letterOf(q) + ' — ' + (q.options[letterOf(q).charCodeAt(0) - 65] ?? '') : q.correct;
+
+function toast(t) { $('toast').textContent = t; $('toast').classList.add('on'); clearTimeout(toast.t); toast.t = setTimeout(() => $('toast').classList.remove('on'), 2600); }
+function ask(title, text, yes, bad) {
+  $('askTitle').textContent = title; $('askText').textContent = text; $('askYes').textContent = yes; $('askYes').className = 'btn' + (bad ? ' bad' : '');
+  $('ask').returnValue = 'no'; $('ask').showModal();
+  return new Promise(r => $('ask').addEventListener('close', () => r($('ask').returnValue === 'yes'), { once: true }));
+}
+// One action at a time, so a double tap can't skip a question
+async function go(fn) {
+  if (busy) return; busy = true; paintButtons();
+  try { await fn(); $('error').textContent = ''; } catch (e) { $('error').textContent = e.message; }
+  busy = false;
+  try { await refresh(); } catch (e) { $('error').textContent = e.message; }
+}
+
+/* ---------- Sign in ---------- */
+async function boot() {
+  const { data } = await db.auth.getSession();
+  if (!data.session || !await run(db.rpc('is_quiz_admin'))) { $('login').hidden = false; return; }
+  $('login').hidden = true; $('app').hidden = false; $('topacts').hidden = false;
+  if (started) return; started = true;
+  await syncClock(); await loadQuestions(); code = await joinCode();
+  showTab('live');
+  watch(refresh); setInterval(paintClock, 250);
+}
+$('login').onsubmit = e => { e.preventDefault(); act(async () => {
+  await run(db.auth.signInWithPassword({ email: $('email').value, password: $('password').value }));
+  if (!await run(db.rpc('is_quiz_admin'))) { await db.auth.signOut(); throw Error('That account is not set up as the quiz master'); }
+  $('password').value = ''; await boot();
+}); };
+$('signout').onclick = () => act(async () => { await db.auth.signOut(); location.reload(); });
+
+/* ---------- Tabs ---------- */
+function showTab(t) { tab = t; all('[data-tab]').forEach(b => b.setAttribute('aria-selected', b.dataset.tab === t)); all('[data-panel]').forEach(p => p.hidden = p.dataset.panel !== t); if (t === 'settings') paintCode(); }
+all('[data-tab]').forEach(b => b.onclick = () => showTab(b.dataset.tab));
+
+/* ---------- Data ---------- */
+async function loadQuestions() { qs = await run(db.from('quiz_questions').select('*').order('position').order('id')); bankKey = liveKey = ''; }
+async function refresh() {
+  let s = await state();
+  if (s.phase === 'answering' && Date.parse(s.deadline) <= now()) { await run(db.rpc('close_quiz')); s = await state(); }
+  const p = await players(), a = await answers(s.number);
+  S = s; P = p; A = a; paint();
+}
+
+/* ---------- The next step: one big button that always does the right thing ---------- */
+async function showQuestion(n) {
+  const q = qs[n - 1]; let photo = null;
+  if (q.photo) photo = (await run(db.storage.from('quiz-media').createSignedUrl(q.photo, 3600))).signedUrl;
+  await update({ number: n, phase: 'ready', round_name: q.round_name, remaining: q.seconds, question: { prompt: q.prompt, kind: q.kind, options: q.options, photo, zoom: q.zoom } });
+}
+const lock = () => update({ phase: 'locked' });
+const board = () => update({ phase: 'leaderboard' });
+const finish = () => update({ phase: 'finished' });
+const nextQuestion = () => showQuestion(S.number + 1);
+const runFor = secs => update({ phase: 'answering', deadline: new Date(now() + secs * 1000).toISOString() });
+const startTimer = () => runFor(S.remaining);
+const reopen = () => runFor(10);
+const pause = () => update({ phase: 'paused', remaining: Math.max(1, secondsLeft(S)) });
+const extend = () => S.phase === 'answering' ? update({ deadline: new Date(Date.parse(S.deadline) + 10000).toISOString() }) : update({ remaining: S.remaining + 10 });
+async function saveMarks() {
+  const marks = {}; all('[data-player]').forEach(r => marks[r.dataset.player] = r.dataset.right === '1' ? 1 : 0); // one for each right answer
+  await run(db.rpc('score_quiz', { q: S.number, marks }));
+}
+async function reveal() { await saveMarks(); await update({ phase: 'revealed', question: { ...S.question, reveal: answerText(current()) } }); }
+
+function plan() {
+  const q = current(), last = S.number >= qs.length, next = qs[S.number], roundEnds = q && next && next.round_name !== q.round_name;
+  const b = (label, fn, cls) => ({ label, fn, cls });
+  const plus = b('+10 seconds', extend), end = b('Finish the quiz', async () => { if (await ask('Finish the quiz now?', 'The TV will show the final results. You can\'t go back to the questions.', 'Finish')) await finish(); });
+  switch (S.phase) {
+    case 'lobby': { const why = !code ? 'Set a joining passcode in Settings first.' : !qs.length ? 'Add your questions first.' : !P.length ? 'Waiting for the first player to scan in.' : 'No one can join once you start, so check everyone is in.';
+      return { main: b('Start the quiz', () => showQuestion(1), 'go'), off: !code || !qs.length || !P.length, hint: why, more: [] }; }
+    case 'ready': return { main: b('Start the timer · ' + S.remaining + ' seconds', startTimer, 'go'), hint: 'The question is on the TV. Read it out, then start.', more: [plus, b('Skip this question', last ? finish : nextQuestion)] };
+    case 'answering': return { main: b('Lock answers now', lock), hint: 'Locks by itself when time is up or everyone has answered.', more: [b('Pause', pause), plus] };
+    case 'paused': return { main: b('Resume the timer · ' + S.remaining + ' seconds', startTimer, 'go'), hint: '', more: [plus, b('Lock answers', lock)] };
+    case 'locked': return { main: b('Save marks and reveal', reveal), hint: A.length ? 'Check the marks below first.' : 'No one answered this one.', more: A.length < P.length ? [b('Reopen for 10 seconds', reopen)] : [] };
+    case 'revealed': {
+      const keep = fn => async () => { if (A.length) await saveMarks(); await fn(); }; // any changed mark is saved before moving on
+      const lb = b('Show the leaderboard', keep(board)), nx = b('Next question', keep(nextQuestion)), more = A.length ? [b('Update marks', async () => { await saveMarks(); toast('Scores updated'); })] : [];
+      if (last) return { main: b('Show the final results', keep(finish), 'go'), hint: 'That was the last question.', more: [lb, ...more] };
+      return roundEnds ? { main: lb, hint: 'End of ' + q.round_name + '. Next round: ' + next.round_name + '.', more: [nx, ...more, end] } : { main: nx, hint: '', more: [lb, ...more, end] }; }
+    case 'leaderboard': return last ? { main: b('Show the final results', finish, 'go'), hint: '', more: [] } : { main: b('Next question', nextQuestion), hint: 'Up next: question ' + (S.number + 1) + ', ' + next.round_name + '.', more: [end] };
+    default: return { main: b('Set up a new game', async () => showTab('settings')), hint: 'The final results are on the TV.', more: [] };
+  }
+}
+
+/* ---------- Painting ---------- */
+function paintButtons() {
+  if (!S) return; const p = plan(), m = $('primary');
+  m.textContent = p.main.label; m.className = 'btn big ' + (p.main.cls || ''); m.disabled = busy || !!p.off; m.onclick = () => go(p.main.fn); $('hint').textContent = p.hint;
+  $('more').replaceChildren(...p.more.map(x => { const e = document.createElement('button'); e.className = 'btn ghost'; e.textContent = x.label; e.disabled = busy; e.onclick = () => go(x.fn); return e; }));
+}
+function paintClock() {
+  if (!S) return; const n = S.phase === 'answering' ? secondsLeft(S) : ['ready', 'paused'].includes(S.phase) ? S.remaining : null;
+  $('stTime').textContent = n === null ? '–' : n + ' s'; $('stTimeBox').className = S.phase === 'answering' && n <= 5 ? 'low' : '';
+}
+function paint() {
+  const q = current(), [label, cls] = PHASES[S.phase] || [S.phase, ''];
+  $('phase').textContent = label; $('phase').className = 'badge ' + cls;
+  $('stPlayers').textContent = P.length; $('stQuestion').textContent = S.number ? S.number + ' of ' + qs.length : qs.length + ' ready';
+  $('stAnswers').textContent = S.number && S.phase !== 'ready' ? A.length + ' of ' + P.length : '–'; paintClock();
+  const key = JSON.stringify([S, P, A.map(x => [x.player, x.points]), qs.length, code]);
+  if (key !== liveKey) { liveKey = key; paintButtons(); paintNow(q); paintSide(); paintRoster(); }
+  paintMarks(q); paintBank();
+}
+function paintNow(q) {
+  if (S.phase === 'lobby') $('now').innerHTML = '<p class="lead">' + (P.length ? plural(P.length, 'player') + ' in: ' + P.map(x => esc(x.name)).join(', ') + '.' : 'Open the TV screen, then ask everyone to scan the QR code with their phone camera.') + '</p>';
+  else if (S.phase === 'finished') { const top = P.filter(x => P.length && x.score === P[0].score); $('now').innerHTML = '<p class="qmeta">Winner' + (top.length > 1 ? 's' : '') + '</p><p class="q">' + (top.map(x => esc(x.name)).join(' and ') || 'No players') + '</p>'; }
+  else if (q) $('now').innerHTML = '<p class="qmeta">' + esc(q.round_name) + ' · ' + KINDS[q.kind] + '</p><p class="q">' + esc(q.prompt) + '</p>' + (S.question && S.question.photo ? '<img alt="The full picture" src="' + esc(S.question.photo) + '">' : '') +
+    '<p class="ans">' + esc(answerText(q)) + '<small>' + (S.phase === 'revealed' || S.phase === 'leaderboard' ? 'Shown on the TV.' : 'Only you can see this.') + (q.alternatives ? ' Also accept: ' + esc(q.alternatives) : '') + '</small></p>';
+}
+function paintSide() {
+  const lobby = S.phase === 'lobby'; $('readyBox').hidden = $('qrBox').hidden = !lobby; $('boardBox').hidden = lobby;
+  if (lobby) {
+    const li = (ok, t, d) => '<li class="' + (ok ? 'ok' : '') + '">' + t + '<span>' + d + '</span></li>';
+    $('checks').innerHTML = li(code, 'Joining passcode', code ? 'Set, and built into the QR code' : 'Set one in Settings') + li(qs.length, 'Questions', qs.length ? plural(qs.length, 'question') + ' in ' + plural(new Set(qs.map(x => x.round_name)).size, 'round') : 'Add some in Questions') + li(P.length, 'Players', P.length ? plural(P.length, 'player') + ' joined' : 'No one has scanned in yet');
+    const link = joinLink(code); if (qrKey !== link) { qrKey = link; $('qr').replaceChildren(); new QRCode($('qr'), { text: link, width: 380, height: 380 }); }
+    $('qrNote').textContent = code ? 'The same code is on the TV. Players only type their name.' : 'Players will also need a passcode.';
+  } else {
+    const pos = places(P); const got = Object.fromEntries(['revealed', 'leaderboard'].includes(S.phase) ? A.map(x => [x.player, x.points]) : []);
+    $('board').innerHTML = P.map((x, i) => '<li class="p' + pos[i] + '"><b>' + pos[i] + '</b><span>' + esc(x.name) + '</span>' + (got[x.id] ? '<em>+' + fmt(got[x.id]) + '</em>' : '') + '<strong>' + fmt(x.score) + '</strong></li>').join('') || '<li><span>No players</span></li>';
+  }
+}
+function paintRoster() {
+  const pos = places(P);
+  $('roster').innerHTML = P.map((x, i) => '<div class="prow"><span class="num">' + (S.phase === 'lobby' ? '' : pos[i]) + '</span><b>' + esc(x.name) + '</b><span class="num">' + fmt(x.score) + '</span><button class="mini del" data-remove="' + esc(x.id) + '">Remove</button></div>').join('') || '<div class="empty"><p>No one has joined yet. They will appear here as they scan in.</p></div>';
+  all('[data-remove]').forEach(b => b.onclick = () => go(async () => { const x = P.find(y => y.id === b.dataset.remove);
+    if (x && await ask('Remove ' + x.name + '?', 'Their answers and score go too. This can\'t be undone.', 'Remove', true)) await run(db.from('quiz_players').delete().eq('id', x.id)); }));
+}
+
+/* ---------- Marking ---------- */
+// Suggested marks ignore capitals, accents, punctuation and a leading "the"; the quiz master always has the last word
+const norm = x => String(x).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/&/g, ' and ').replace(/[^\p{L}\p{N}.]+/gu, ' ').trim().replace(/^(the|an?) /, '').replace(/ /g, '');
+function suggest(q, x) {
+  return [q.correct, ...String(q.alternatives || '').split(',')].map(norm).filter(Boolean).includes(norm(x.answer)) ? 1 : 0;
+}
+function paintMarks(q) {
+  const show = q && ['answering', 'paused', 'locked', 'revealed'].includes(S.phase); $('markBox').hidden = !show; if (!show) { markKey = ''; return; }
+  const edit = ['locked', 'revealed'].includes(S.phase);
+  const key = JSON.stringify([S.phase, S.number, A.map(x => [x.player, x.answer]), P.map(x => x.id), q.correct, q.alternatives]); if (key === markKey) return; markKey = key;
+  $('markNote').textContent = !edit ? 'Who has answered so far' : S.phase === 'revealed' ? 'Change a mark, then press Update marks' : 'Marked for you. Change any you disagree with';
+  $('marks').innerHTML = A.map(x => { const name = esc((P.find(y => y.id === x.player) || {}).name || 'Player'); if (!edit) return '<div class="ansrow"><b>' + name + '</b><span>Answered</span></div>';
+    const v = S.phase === 'revealed' ? x.points : suggest(q, x), opt = q.kind === 'mc' ? q.options[x.answer.charCodeAt(0) - 65] : null;
+    return '<div class="ansrow" data-player="' + esc(x.player) + '" data-right="' + (v > 0 ? 1 : 0) + '"><b>' + name + '</b><span>' + esc(x.answer) + (opt ? ' — ' + esc(opt) : '') + '</span><span class="seg"><button class="y">Right</button><button class="n">Wrong</button></span></div>'; }).join('') +
+    P.filter(p => !A.some(x => x.player === p.id)).map(p => '<div class="ansrow"><b>' + esc(p.name) + '</b><span class="none">' + (edit ? 'No answer' : 'Still thinking') + '</span></div>').join('');
+  all('[data-player]').forEach(r => { const [y, n] = r.querySelectorAll('.seg button');
+    const set = v => { r.dataset.right = v; y.setAttribute('aria-pressed', v === '1'); n.setAttribute('aria-pressed', v === '0'); }; set(r.dataset.right);
+    y.onclick = () => set('1'); n.onclick = () => set('0'); });
+}
+
+/* ---------- Questions ---------- */
+function paintBank() {
+  const key = [inPlay(), S.number, qs.map(q => q.id)].join(); if (key === bankKey) return; bankKey = key;
+  const playing = inPlay(); let round = null;
+  $('qSummary').textContent = playing ? 'The quiz is running: you can edit questions and add new ones to the end, but not move or delete.' : plural(qs.length, 'question') + '. They are asked in this order.';
+  $('bank').innerHTML = qs.map((q, i) => { const head = q.round_name !== round ? '<h2 class="round">' + esc(round = q.round_name) + '</h2>' : '';
+    const detail = q.kind === 'mc' ? q.options.map((o, n) => n === letterOf(q).charCodeAt(0) - 65 ? '<b>' + esc(o) + '</b>' : esc(o)).join(' · ') : '<b>' + esc(q.correct) + '</b>' + (q.alternatives ? ' · also ' + esc(q.alternatives) : '');
+    return head + '<article class="qcard' + (playing && i === S.number - 1 ? ' live' : '') + '"><span class="n">' + (i + 1) + '</span><div><p>' + esc(q.prompt) + '</p><small>' + detail + '</small><small>' + KINDS[q.kind] + (q.photo && q.kind !== 'photo' ? ' · with picture' : '') + (q.kind === 'photo' && !q.photo ? ' · <strong>picture missing</strong>' : '') + ' · ' + q.seconds + ' seconds</small></div><div class="acts"><button class="mini" aria-label="Move up" data-up="' + i + '"' + (playing || !i ? ' disabled' : '') + '>↑</button><button class="mini" aria-label="Move down" data-down="' + i + '"' + (playing || i === qs.length - 1 ? ' disabled' : '') + '>↓</button><button class="mini" data-edit="' + i + '">Edit</button><button class="mini del" data-del="' + i + '"' + (playing ? ' disabled' : '') + '>Delete</button></div></article>'; }).join('') || '<div class="empty"><p>No questions yet. Add one, or paste a list from Excel.</p></div>';
+  const each = (k, fn) => all('[data-' + k + ']').forEach(b => b.onclick = () => fn(+b.dataset[k]));
+  each('up', i => move(i, i - 1)); each('down', i => move(i, i + 1)); each('edit', i => openQuestion(qs[i]));
+  each('del', i => go(async () => { if (await ask('Delete this question?', qs[i].prompt, 'Delete', true)) { await notPlaying(); await run(db.from('quiz_questions').delete().eq('id', qs[i].id)); await loadQuestions(); } }));
+}
+async function notPlaying() { const s = await state(); if (!['lobby', 'finished'].includes(s.phase)) throw Error('The quiz is running, so questions can\'t be moved or deleted'); }
+const move = (a, b) => go(async () => { await notPlaying(); const list = [...qs]; list.splice(b, 0, list.splice(a, 1)[0]);
+  for (const [i, q] of list.entries()) if (q.position !== i + 1) await run(db.from('quiz_questions').update({ position: i + 1 }).eq('id', q.id)); await loadQuestions(); });
+
+let editing = null, photoPath = null, photoFile = null, objectUrl = null;
+$('optBox').insertAdjacentHTML('beforeend', 'ABCD'.split('').map((l, i) => '<div class="opt"><input type="radio" name="right" value="' + l + '" aria-label="' + l + ' is correct"><b>' + l + '</b><input id="o' + i + '" aria-label="Option ' + l + '" maxlength="120"></div>').join(''));
+const kind = () => document.querySelector('[name=kind]:checked').value;
+function formKind() { const k = kind(); $('optBox').hidden = k !== 'mc'; $('ansBox').hidden = k === 'mc'; $('photoLbl').textContent = k === 'photo' ? 'Picture' : 'Picture (optional)'; $('zoomBox').hidden = k !== 'photo'; zoom(); }
+function zoom() { $('zoomOut').textContent = $('fZoom').value + '%'; $('prevImg').style.transform = 'scale(' + (kind() === 'photo' ? $('fZoom').value / 100 : 1) + ')'; }
+function preview(url) { $('photoPrev').hidden = !url; if (url) $('prevImg').src = url; zoom(); }
+all('[name=kind]').forEach(r => r.onchange = formKind); $('fZoom').oninput = zoom;
+function openQuestion(q) {
+  editing = q || null; photoPath = q ? q.photo : null; photoFile = null; const lastQ = qs[qs.length - 1]; $('qForm').reset(); $('qMsg').textContent = '';
+  const v = q || { kind: 'mc', round_name: lastQ ? lastQ.round_name : 'General knowledge', prompt: '', options: [], correct: '', alternatives: '', zoom: 400, seconds: 20 };
+  $('qTitle').textContent = q ? 'Edit question ' + (qs.indexOf(q) + 1) : 'Add a question'; document.querySelector('[name=kind][value=' + v.kind + ']').checked = true;
+  $('rounds').innerHTML = [...new Set(qs.map(x => x.round_name))].map(r => '<option value="' + esc(r) + '">').join('');
+  $('fRound').value = v.round_name; $('fPrompt').value = v.prompt; for (let i = 0; i < 4; i++) $('o' + i).value = v.options[i] || '';
+  if (v.kind === 'mc' && v.correct) { const r = document.querySelector('[name=right][value="' + letterOf(v) + '"]'); if (r) r.checked = true; }
+  formKind(); $('fCorrect').value = v.kind === 'mc' ? '' : v.correct; $('fAlts').value = v.alternatives || ''; $('fZoom').value = v.kind === 'photo' ? v.zoom : 400; $('fSeconds').value = v.seconds;
+  preview(null); if (photoPath) run(db.storage.from('quiz-media').createSignedUrl(photoPath, 3600)).then(r => { if (editing === q && !photoFile) preview(r.signedUrl); }).catch(() => {});
+  $('qDialog').showModal();
+}
+$('add').onclick = () => openQuestion();
+$('fPhoto').onchange = () => { const f = $('fPhoto').files[0]; if (!f) return; if (f.size > 5e6 || !f.type.startsWith('image/')) { $('qMsg').textContent = 'Choose a picture under 5 MB'; $('fPhoto').value = ''; return; } $('qMsg').textContent = ''; photoFile = f; URL.revokeObjectURL(objectUrl); preview(objectUrl = URL.createObjectURL(f)); };
+$('photoOff').onclick = () => { photoFile = null; photoPath = null; $('fPhoto').value = ''; preview(null); };
+function check(q) { // shared by the form and the Excel paste
+  if (!q.round_name) return 'Enter the round'; if (!q.prompt) return 'Enter the question';
+  if (q.kind === 'mc') { if (q.options.length !== 4 || q.options.some(o => !o)) return 'Fill in all four options'; if (!/^[ABCD]$/.test(q.correct)) return 'Select the correct option'; }
+  else if (!q.correct) return 'Enter the correct answer';
+  if (!(q.seconds >= 5 && q.seconds <= 120)) return 'Seconds must be between 5 and 120';
+  return '';
+}
+const lastPos = () => qs.reduce((m, q) => Math.max(m, q.position), 0);
+$('qForm').onsubmit = async e => {
+  e.preventDefault(); const t = id => $(id).value.trim(), k = kind(), right = document.querySelector('[name=right]:checked');
+  const q = { round_name: t('fRound'), kind: k, prompt: t('fPrompt'), options: k === 'mc' ? [0, 1, 2, 3].map(i => t('o' + i)) : [], correct: k === 'mc' ? (right ? right.value : '') : t('fCorrect'), alternatives: k === 'mc' ? '' : t('fAlts'), photo: photoPath, zoom: k === 'photo' ? +$('fZoom').value : 100, seconds: Math.round(+$('fSeconds').value) };
+  const bad = check(q) || (k === 'photo' && !photoPath && !photoFile ? 'Choose the picture' : ''); $('qMsg').textContent = bad; if (bad) return;
+  $('qSave').disabled = true;
+  try {
+    if (photoFile) { q.photo = crypto.randomUUID(); await run(db.storage.from('quiz-media').upload(q.photo, photoFile, { contentType: photoFile.type })); }
+    await run(editing ? db.from('quiz_questions').update(q).eq('id', editing.id) : db.from('quiz_questions').insert({ ...q, position: lastPos() + 1 }));
+    await loadQuestions(); await refresh(); $('qDialog').close(); toast(editing ? 'Question saved' : 'Question added');
+  } catch (err) { $('qMsg').textContent = err.message; }
+  $('qSave').disabled = false;
+};
+all('[data-close]').forEach(b => b.onclick = () => b.closest('dialog').close());
+
+/* ---------- Paste from Excel ---------- */
+const HEAD = ['Round', 'Type', 'Question', 'A', 'B', 'C', 'D', 'Answer', 'Also accept', 'Seconds'];
+const SAMPLE = [HEAD, ['Christmas', 'MCQ', 'How many reindeer pull Santa\'s sleigh, counting Rudolph?', '7', '8', '9', '10', 'C', '', '20'], ['Christmas', 'Typed', 'Which country gives London its Trafalgar Square tree?', '', '', '', '', 'Norway', '', '30'], ['Christmas', 'Picture', 'Whose Christmas jumper is this?', '', '', '', '', 'Grandad', 'Grandpa, Granddad', '30']];
+$('import').onclick = () => { $('iForm').reset(); $('iMsg').textContent = ''; $('iDialog').showModal(); };
+$('copyHead').onclick = async () => { const t = SAMPLE.map(r => r.join('\t')).join('\n'); try { await navigator.clipboard.writeText(t); toast('Copied. Paste into cell A1 in Excel'); } catch (e) { $('iText').value = t; toast('Copy it from the box below'); } };
+function cells(text) { // Excel copies as tab-separated text, quoting any cell that has a line break or quote in it
+  const rows = [[]]; let cell = '', quoted = false; text = text.replace(/\r/g, '');
+  for (let i = 0; i < text.length; i++) { const c = text[i];
+    if (quoted) { if (c === '"' && text[i + 1] === '"') { cell += '"'; i++; } else if (c === '"') quoted = false; else cell += c; }
+    else if (c === '"' && !cell) quoted = true; else if (c === '\t') { rows.at(-1).push(cell.trim()); cell = ''; } else if (c === '\n') { rows.at(-1).push(cell.trim()); cell = ''; rows.push([]); } else cell += c; }
+  rows.at(-1).push(cell.trim()); return rows.filter(r => r.some(Boolean));
+}
+function parseRows(text) {
+  const types = { mcq: 'mc', 'multiple choice': 'mc', picture: 'photo', 'guess the picture': 'photo', typed: 'text', 'typed answer': 'text' }, problems = [], out = [];
+  let rows = cells(text); if (rows[0] && rows[0][0].toLowerCase() === 'round') rows = rows.slice(1);
+  rows.forEach((r, i) => { const k = types[(r[1] || '').toLowerCase()]; if (!k) { problems.push('Row ' + (i + 1) + ': Type must be MCQ, Picture or Typed'); return; }
+    const q = { round_name: r[0], kind: k, prompt: r[2] || '', options: k === 'mc' ? [3, 4, 5, 6].map(n => r[n] || '') : [], correct: k === 'mc' ? (r[7] || '').toUpperCase() : r[7] || '', alternatives: k === 'mc' ? '' : r[8] || '', photo: null, zoom: k === 'photo' ? 400 : 100, seconds: Math.round(+(r[9] || 20)) };
+    const bad = check(q); bad ? problems.push('Row ' + (i + 1) + ': ' + bad) : out.push({ ...q, position: lastPos() + out.length + 1 }); });
+  if (!rows.length) problems.push('Paste at least one row'); if (problems.length) throw Error(problems.slice(0, 4).join('. ') + (problems.length > 4 ? '. And ' + (problems.length - 4) + ' more' : '')); return out;
+}
+$('iForm').onsubmit = async e => { e.preventDefault(); $('iMsg').textContent = '';
+  try { const list = parseRows($('iText').value); await run(db.from('quiz_questions').insert(list)); await loadQuestions(); await refresh(); $('iDialog').close(); toast(plural(list.length, 'question') + ' added'); } catch (err) { $('iMsg').textContent = err.message; } };
+
+/* ---------- Settings ---------- */
+function paintCode() { $('codeNow').textContent = code || 'Not set'; }
+$('codeForm').onsubmit = e => { e.preventDefault(); go(async () => { await run(db.rpc('set_quiz_code', { c: $('code').value })); $('code').value = ''; code = await joinCode(); paintCode(); toast('Passcode saved. The QR code has changed'); }); };
+$('resetWord').oninput = () => $('resetBtn').disabled = $('resetWord').value.trim().toUpperCase() !== 'RESET';
+$('resetForm').onsubmit = e => { e.preventDefault(); if ($('resetBtn').disabled) return; go(async () => { await run(db.rpc('reset_quiz')); $('resetWord').value = ''; $('resetBtn').disabled = true; await loadQuestions(); showTab('live'); toast('Ready for a new game. Everyone scans in again'); }); };
+
+act(boot);
